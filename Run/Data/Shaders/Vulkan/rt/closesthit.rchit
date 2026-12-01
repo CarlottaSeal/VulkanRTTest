@@ -133,7 +133,8 @@ void writeResAt(uint pixIdx, Reservoir r, bool toA) {
 }
 
 // pHat including visibility (Bitterli Alg. 3). Inline rayQuery is much
-// cheaper than traceRayEXT here because we fire ~23 shadow rays per pixel.
+// cheaper than traceRayEXT here because we fire ~13 shadow rays per pixel.
+// (8 candidates + 1 temporal + 4 spatial)
 float pHatVisible(int idx, vec3 hitPos, vec3 N) {
     if (idx < 0) return 0.0;
     vec3  lp        = lbuf.d[idx*2 + 0].xyz;
@@ -235,7 +236,7 @@ void main()
     r.hitWorld   = hitWorld;
     r.pHatStored = 0.0;
 
-    const int kCandidateCount = 16;
+    const int kCandidateCount = 8;
     for (int s = 0; s < kCandidateCount; ++s) {
         int   idx  = clamp(int(frand(rng) * float(numLights)), 0, int(numLights) - 1);
         float pHat = pHatVisible(idx, hitWorld, shadingN);
@@ -271,7 +272,7 @@ void main()
     }
 
     // Spatial reuse — concentric-disk taps.
-    const int   kSpatialTaps   = 6;
+    const int   kSpatialTaps   = 4;
     const float kSpatialRadius = 10.0;
     for (int t = 0; t < kSpatialTaps; ++t) {
         vec2 u = vec2(frand(rng), frand(rng)) * 2.0 - 1.0;
