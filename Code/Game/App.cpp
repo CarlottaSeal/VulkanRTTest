@@ -17,8 +17,14 @@
 #include "Engine/Input/KeyButtonState.hpp"
 #include "Engine/Input/InputSystem.hpp"
 #include "Engine/Audio/AudioSystem.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <thread>
+#include "Engine/Job/JobSystem.h"
 
 #include "Game/App.hpp"
+#include "Game/NeuralDenoiser.hpp"
+#include "Game/DenoiseCapture.hpp"
 #include "Game/Game.hpp"
 #include "Game/Gamecommon.hpp"
 #include "Game/EngineBuildPreferences.hpp"
@@ -29,16 +35,15 @@ App* g_theApp = nullptr;
 Renderer* g_theRenderer = nullptr;
 VulkanDeferredPath* g_theDeferred = nullptr;
 VulkanRTPath* g_theRTPath = nullptr;
+NeuralDenoiser* g_theDenoiser = nullptr;
+DenoiseCapture* g_theDenoiseCapture = nullptr;
 InputSystem* g_theInput = nullptr;
 //AudioSystem* g_theAudio = nullptr;
 Window* g_theWindow = nullptr;
 Game* g_theGame = nullptr;
 
-// RT lights, exposed so Game.cpp can debug-draw them and so the camera UBO
-// gets the matching numLights count.
+// Exposed so the camera UBO gets the matching numLights count.
 uint32_t g_rtNumLights = 0;
-std::vector<Vec3>  g_rtLightPositions;
-std::vector<Rgba8> g_rtLightColors;
 
 App::App()
 {
@@ -292,14 +297,10 @@ void App::Startup()
 		                         (uint32_t)matDiffuseSlot.size());
 
 		// 16 strong lights — enough for variety but few enough that each
-		// region of the scene is clearly dominated by one or two, so atrous
-		// neighbor averaging doesn't smear different palette tints into grey.
+		// region of the scene is clearly dominated by one or two, so spatial
+		// filtering doesn't smear different palette tints into grey.
 		constexpr uint32_t kNumLights = 16;
 		g_rtNumLights = kNumLights;
-		g_rtLightPositions.clear();
-		g_rtLightColors.clear();
-		g_rtLightPositions.reserve(kNumLights);
-		g_rtLightColors.reserve(kNumLights);
 		std::vector<float> lightData(kNumLights * 8);
 		auto frand01 = []() { return (float)rand() / (float)RAND_MAX; };
 		// Discrete saturated palette — random independent RGB channels gave
@@ -328,12 +329,6 @@ void App::Startup()
 			d[5] = kPalette[p][1];
 			d[6] = kPalette[p][2];
 			d[7] = 0.f;
-			g_rtLightPositions.emplace_back(d[0], d[1], d[2]);
-			g_rtLightColors.emplace_back(
-				(unsigned char)(d[4] * 255.f),
-				(unsigned char)(d[5] * 255.f),
-				(unsigned char)(d[6] * 255.f),
-				255);
 		}
 		g_theRTPath->SetLights(lightData.data(), kNumLights);
 
@@ -359,8 +354,27 @@ void App::Startup()
 		                              "Data/Shaders/Vulkan/rt/shadowmiss.rmiss.spv");
 		g_theRTPath->CreateSBT();
 		g_theRTPath->UpdateDescriptors(s_sceneTLAS, s_sponzaBLAS);
-		g_theRTPath->CreateDenoisePipelines("Data/Shaders/Vulkan/rt/atrous.comp.spv",
-		                                    "Data/Shaders/Vulkan/rt/composite.comp.spv");
+		g_theRTPath->CreateNeuralDenoiser("Data/Models/denoiser_kpcn.weights",
+		                                  "Data/Shaders/Vulkan/rt/kpcn_conv_in.comp.spv",
+		                                  "Data/Shaders/Vulkan/rt/kpcn_conv_mid.comp.spv",
+		                                  "Data/Shaders/Vulkan/rt/kpcn_conv_mid_cm.comp.spv",
+		                                  "Data/Shaders/Vulkan/rt/kpcn_apply.comp.spv",
+		                                  "Data/Shaders/Vulkan/rt/kpcn_temporal.comp.spv");
+
+		// One worker drives the inference (ORT's own pool does the math), one
+		// IO thread writes capture samples.
+		g_theJobSystem = new JobSystem(JobSystemConfig{ 1, 1 });
+		g_theJobSystem->Startup();
+		g_theDenoiseCapture = new DenoiseCapture();
+
+		g_theDenoiser = new NeuralDenoiser();
+		int ortThreads = (int)std::thread::hardware_concurrency() / 2;
+		if (ortThreads < 1) ortThreads = 1;
+		if (!g_theDenoiser->Load(L"Data/Models/denoiser_kpcn.onnx", ortThreads))
+		{
+			delete g_theDenoiser;
+			g_theDenoiser = nullptr;
+		}
 	}
 #endif
 
@@ -368,6 +382,7 @@ void App::Startup()
 	g_theGame->m_gameClock = new Clock(Clock::GetSystemClock());
 
 	g_theEventSystem->SubscribeEventCallBackFunction("quit", OnQuitEvent);
+	g_theEventSystem->SubscribeEventCallBackFunction("denoise_capture", OnDenoiseCaptureEvent);
 
 	g_theDevConsole->AddLine(Rgba8::BLUE, "Type help for a list of commands");
 }
@@ -378,6 +393,16 @@ void App::Shutdown()
 	g_theGame = nullptr;
 
 #ifdef ENGINE_VULKAN_RENDERER
+	if (g_theJobSystem) { g_theJobSystem->Shutdown(); delete g_theJobSystem; g_theJobSystem = nullptr; }
+	delete g_theDenoiseCapture;
+	g_theDenoiseCapture = nullptr;
+	if (g_theDenoiser)
+	{
+		g_theDenoiser->ForgetInFlightJob();
+		g_theDenoiser->Shutdown();
+		delete g_theDenoiser;
+		g_theDenoiser = nullptr;
+	}
 	if (g_theRTPath)   { g_theRTPath->Shutdown();   delete g_theRTPath;   g_theRTPath   = nullptr; }
 	if (g_theDeferred) { g_theDeferred->Shutdown(); delete g_theDeferred; g_theDeferred = nullptr; }
 #endif
@@ -477,6 +502,9 @@ void App::RunFrame()
 	Update();
 	Render();
 	EndFrame();
+
+	if (g_theGame && g_theGame->m_syncGpuEachFrame && !g_theGame->m_isInAttractMode)
+		vkDeviceWaitIdle(g_theRenderer->GetSubRenderer()->GetDevice());
 }
 
 void App::Update()
@@ -531,5 +559,19 @@ bool OnQuitEvent(EventArgs& args)
 {
 	UNUSED(args);
 	g_theApp->HandleQuitRequested();
+	return true;
+}
+
+// denoise_capture poses=200 frames=512 dir=Data/DenoiseSet
+// The camera is taken over until it finishes.
+bool OnDenoiseCaptureEvent(EventArgs& args)
+{
+	if (!g_theDenoiseCapture) return false;
+	int poses  = args.GetValue("poses", 200);
+	int frames = args.GetValue("frames", 512);
+	std::string dir = args.GetValue("dir", "Data/DenoiseSet");
+	g_theDenoiseCapture->Start(dir, poses, frames);
+	g_theDevConsole->AddLine(Rgba8::GREEN, Stringf("denoise_capture: %d poses x %d frames -> %s",
+	                                               poses, frames, dir.c_str()));
 	return true;
 }
