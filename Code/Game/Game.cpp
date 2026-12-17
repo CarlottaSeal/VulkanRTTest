@@ -100,9 +100,14 @@ void Game::Update()
 		}
 	}
 
+	if (g_theApp->WasKeyJustPressed('F'))
+	{
+		m_freezeCamera = !m_freezeCamera;
+	}
 	if (!m_isInAttractMode)
 	{
-		m_player->Update((float)s_theSystemClock->GetDeltaSeconds());
+		if (!m_freezeCamera)
+			m_player->Update((float)s_theSystemClock->GetDeltaSeconds());
 		DebugRenderSystemInputUpdate();
 	}
 
@@ -121,6 +126,10 @@ void Game::Update()
 	if (g_theApp->WasKeyJustPressed('L'))
 	{
 		m_syncGpuEachFrame = !m_syncGpuEachFrame;
+	}
+	if (g_theApp->WasKeyJustPressed('I'))
+	{
+		m_giMode = (m_giMode + 1) % 6;
 	}
 
 	if (g_theDevConsole->GetMode() == OPEN_FULL)
@@ -175,6 +184,7 @@ void Game::Render() const
 	const float rgtArr[3] = { right.x, right.y, right.z };
 	const float upArr[3]  = { up.x,    up.y,    up.z    };
 	extern uint32_t g_rtNumLights;
+	g_theRTPath->SetGIMode(m_giMode);
 	g_theRTPath->UpdateCameraVectors(eyeArr, fwdArr, rgtArr, upArr,
 	                                  fovTan, aspect,
 	                                  m_rtFrameId++, g_rtNumLights);
@@ -183,23 +193,24 @@ void Game::Render() const
 	const uint32_t w = (uint32_t)winDim.x;
 	const uint32_t h = (uint32_t)winDim.y;
 	g_theRTPath->TraceRays(cmd, w, h);
-	const bool gpuDenoise = !capturing && m_useDenoiser && m_denoiseOnGpu && g_theRTPath->HasNeuralDenoiser();
+	const bool giDebug    = m_giMode == 1 || m_giMode == 2;   // debug views bypass the denoiser
+	const bool gpuDenoise = !capturing && !giDebug && m_useDenoiser && m_denoiseOnGpu && g_theRTPath->HasNeuralDenoiser();
 	if (gpuDenoise)
 	{
 		g_theRTPath->RunNeuralDenoise(cmd);
 	}
 	else
 	{
-		bool denoised = !capturing && m_useDenoiser && !m_denoiseOnGpu && g_theDenoiser && g_theDenoiser->Update(dn);
+		bool denoised = !capturing && !giDebug && m_useDenoiser && !m_denoiseOnGpu && g_theDenoiser && g_theDenoiser->Update(dn);
 		g_theRTPath->EndDenoiseFrame(cmd, denoised);
 	}
 	g_theRTPath->BlitToSwapImage(cmd, w, h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
 	char hudBuf[160];
 	snprintf(hudBuf, sizeof(hudBuf),
-	         " pos: %.1f %.1f %.1f   yaw: %.1f  pitch: %.1f",
+	         " pos: %.1f %.1f %.1f   yaw: %.1f  pitch: %.1f   %ux%u",
 	         m_player->m_position.x, m_player->m_position.y, m_player->m_position.z,
-	         m_player->m_orientation.m_yawDegrees, m_player->m_orientation.m_pitchDegrees);
+	         m_player->m_orientation.m_yawDegrees, m_player->m_orientation.m_pitchDegrees, w, h);
 	DebugAddScreenText(hudBuf,
 	                   m_screenCamera.GetOrthographicTopRight() - Vec2(580.f, 50.f),
 	                   12.f, Vec2::ZERO, 0.f);
@@ -240,6 +251,13 @@ void Game::Render() const
 		                   m_screenCamera.GetOrthographicTopRight() - Vec2(580.f, 130.f),
 		                   12.f, Vec2::ZERO, 0.f);
 	}
+	static const char* kGIModeNames[] = { "off", "debug: bounce normals", "debug: bounce radiance", "on (1 sample, no reuse)", "on (temporal reuse)", "on (temporal + spatial reuse)" };
+	char giBuf[96];
+	snprintf(giBuf, sizeof(giBuf), " GI [I]: %s   camera [F]: %s", kGIModeNames[m_giMode],
+	         m_freezeCamera ? "frozen" : "free");
+	DebugAddScreenText(giBuf,
+	                   m_screenCamera.GetOrthographicTopRight() - Vec2(580.f, 150.f),
+	                   12.f, Vec2::ZERO, 0.f);
 	if (g_theDenoiseCapture && !g_theDenoiseCapture->Status().empty())
 		DebugAddScreenText(g_theDenoiseCapture->Status(),
 		                   m_screenCamera.GetOrthographicTopRight() - Vec2(580.f, 110.f),

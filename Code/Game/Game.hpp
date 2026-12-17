@@ -45,6 +45,8 @@ public:
 	// the denoiser passes intermittently stall for ~5 frames (DRAM write storm, 20 FPS);
 	// the small idle gap this leaves avoided most of them in testing for ~2% FPS.
 	bool m_syncGpuEachFrame  = false;
+	bool m_freezeCamera      = false; // F: ignore mouse / keys for the camera
+	uint32_t m_giMode        = 0;     // I: 0 DI only, 1/2 debug bounce normals / radiance, 3 ReSTIR GI initial only, 4 + temporal, 5 + spatial
 private:
 	mutable uint32_t m_rtFrameId = 0;
 	bool m_isSlowMo;

@@ -28,6 +28,11 @@ layout(set = 0, binding = 14) buffer Reservoirs1           { int   d[]; }  resB;
 layout(set = 0, binding = 16, rgba8) uniform image2D albedoImage;
 layout(set = 0, binding = 17, r32ui) uniform uimage2D matIdImage;
 layout(set = 0, binding = 18, r32f)  uniform image2D  depthImage;
+// GI reservoir slot = 12 ints: xs.xyz, wsum, ns.xyz, M, Lo.xyz,
+// pHat-at-acceptance. xs/ns = sample point on the bounce, Lo = its
+// outgoing radiance toward the visible point.
+layout(set = 0, binding = 19) buffer GIReservoirs0         { int   d[]; }  giResA;
+layout(set = 0, binding = 20) buffer GIReservoirs1         { int   d[]; }  giResB;
 
 layout(location = 0) rayPayloadInEXT vec3 payloadColor;
 hitAttributeEXT vec2 attribs;
@@ -160,6 +165,136 @@ float pHatVisible(int idx, vec3 hitPos, vec3 N) {
     return NdL * intensity / (d * d);
 }
 
+// Cosine-weighted direction around n (pdf = cos / pi).
+vec3 cosineHemisphere(vec3 n, inout uint rng) {
+    float u1 = frand(rng), u2 = frand(rng);
+    float r = sqrt(u1), phi = 6.28318531 * u2;
+    vec3 t = normalize(abs(n.z) < 0.999 ? cross(n, vec3(0, 0, 1)) : cross(n, vec3(1, 0, 0)));
+    vec3 b = cross(n, t);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// One bounce from the visible point. Returns false on a miss (sky).
+// xs / ns: hit position and geometric normal facing the ray.
+bool traceBounce(vec3 origin, vec3 dir, out vec3 xs, out vec3 ns, out vec3 albedoS) {
+    xs = vec3(0); ns = vec3(0); albedoS = vec3(0);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF,
+                          origin, 0.0, dir, 10000.0);
+    while (rayQueryProceedEXT(q)) { }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return false;
+
+    uint  prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    float t    = rayQueryGetIntersectionTEXT(q, true);
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    vec3 p0 = fetchVert(ibuf.i[prim*3+0]);
+    vec3 p1 = fetchVert(ibuf.i[prim*3+1]);
+    vec3 p2 = fetchVert(ibuf.i[prim*3+2]);
+    ns = normalize(mat3(o2w) * cross(p1 - p0, p2 - p0));
+    if (dot(ns, dir) > 0.0) ns = -ns;
+    xs = origin + dir * t;
+
+    // matbuf colors are per-material debug hashes, so albedo comes from the
+    // diffuse texture at a coarse mip; untextured materials get mid gray.
+    int slot = matslot.s[trimat.m[prim]];
+    if (slot >= 0) {
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        vec2 uv = fetchUV(uvidx.i[prim*3+0]) * (1.0 - bc.x - bc.y)
+                + fetchUV(uvidx.i[prim*3+1]) * bc.x
+                + fetchUV(uvidx.i[prim*3+2]) * bc.y;
+        albedoS = textureLod(textures[nonuniformEXT(slot)], uv, 5.0).rgb;
+    } else {
+        albedoS = vec3(0.5);
+    }
+    return true;
+}
+
+// Same hemisphere term the DI path uses as its ambient stand-in; here it is
+// the sky radiance seen along a bounce that misses.
+vec3 skyRadiance(vec3 dir) {
+    const vec3 skyColor    = vec3(0.50, 0.65, 0.85);
+    const vec3 groundColor = vec3(0.30, 0.25, 0.22);
+    return mix(groundColor, skyColor, clamp(dir.z * 0.5 + 0.5, 0.0, 1.0)) * 0.15;
+}
+
+// Outgoing radiance at the bounce hit toward the visible point: one random
+// light with a shadow ray (NEE), plus the sky term as a stand-in for further
+// bounces. Same units as the DI path (albedo * I * cos / d^2).
+vec3 shadeBouncePoint(vec3 xs, vec3 ns, vec3 albedoS, uint numLights, inout uint rng) {
+    vec3 E = skyRadiance(ns);
+    int  idx = clamp(int(frand(rng) * float(numLights)), 0, int(numLights) - 1);
+    vec3  lp        = lbuf.d[idx*2 + 0].xyz;
+    float intensity = lbuf.d[idx*2 + 0].w;
+    vec3  lcol      = lbuf.d[idx*2 + 1].rgb;
+    vec3  toL = lp - xs;
+    float d   = length(toL);
+    vec3  L   = toL / max(d, 1e-6);
+    float cosS = dot(ns, L);
+    if (cosS > 0.0 && d > 1e-4) {
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, topLevelAS,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+            0xFF, xs + ns * 0.001, 0.0, L, d - 0.01);
+        while (rayQueryProceedEXT(q)) { }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            E += intensity * lcol * cosS / (d * d) * float(numLights);
+    }
+    return albedoS * E;
+}
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+struct GIReservoir {
+    vec3  xs;          // bounce sample point
+    float wsum;
+    vec3  ns;          // its normal
+    int   M;
+    vec3  Lo;          // its outgoing radiance toward the visible point
+    float pHatStored;
+};
+
+GIReservoir readGIResAt(uint pixIdx, bool fromA) {
+    GIReservoir r;
+    uint b = pixIdx * 12u;
+    int v[12];
+    for (int k = 0; k < 12; ++k) v[k] = fromA ? giResA.d[b + uint(k)] : giResB.d[b + uint(k)];
+    r.xs         = vec3(intBitsToFloat(v[0]), intBitsToFloat(v[1]), intBitsToFloat(v[2]));
+    r.wsum       = intBitsToFloat(v[3]);
+    r.ns         = vec3(intBitsToFloat(v[4]), intBitsToFloat(v[5]), intBitsToFloat(v[6]));
+    r.M          = v[7];
+    r.Lo         = vec3(intBitsToFloat(v[8]), intBitsToFloat(v[9]), intBitsToFloat(v[10]));
+    r.pHatStored = intBitsToFloat(v[11]);
+    return r;
+}
+void writeGIResAt(uint pixIdx, GIReservoir r, bool toA) {
+    uint b = pixIdx * 12u;
+    int v[12] = int[12](
+        floatBitsToInt(r.xs.x), floatBitsToInt(r.xs.y), floatBitsToInt(r.xs.z), floatBitsToInt(r.wsum),
+        floatBitsToInt(r.ns.x), floatBitsToInt(r.ns.y), floatBitsToInt(r.ns.z), r.M,
+        floatBitsToInt(r.Lo.x), floatBitsToInt(r.Lo.y), floatBitsToInt(r.Lo.z), floatBitsToInt(r.pHatStored));
+    for (int k = 0; k < 12; ++k) {
+        if (toA) giResA.d[b + uint(k)] = v[k];
+        else     giResB.d[b + uint(k)] = v[k];
+    }
+}
+
+// Merge reservoir c into r. pHatCurr = c's sample evaluated at the current
+// pixel; jac = solid-angle Jacobian from c's visible point to ours (1 for
+// the same pixel). Weight = pHatCurr * jac * W_c * M_c.
+void giMerge(inout GIReservoir r, GIReservoir c, float pHatCurr, float jac, inout uint rng) {
+    int M = r.M + c.M;
+    if (pHatCurr > 0.0 && c.pHatStored > 0.0) {
+        float w = c.wsum * pHatCurr * jac / c.pHatStored;
+        r.wsum += w;
+        if (frand(rng) * r.wsum < w) {
+            r.xs = c.xs; r.ns = c.ns; r.Lo = c.Lo;
+            r.pHatStored = pHatCurr;
+        }
+    }
+    r.M = M;
+}
+
 bool similarSurface(vec3 nA, float dA, vec3 nB, float dB) {
     return dot(nA, nB) > 0.99
         && abs(dA - dB) <= max(dA, dB) * 0.01;
@@ -223,6 +358,29 @@ void main()
     uint rng = wangHash(uint(gl_LaunchIDEXT.x) * 1973u
                       + uint(gl_LaunchIDEXT.y) * 9277u
                       + frameId * 26699u);
+
+    const uint giMode    = floatBitsToUint(cam.misc.z) & 0x3FFFFFFFu;
+
+    // Debug views of one cosine bounce. Albedo forced to 1 so the image is
+    // the raw value. 1: bounce hit normal (black = sky). 2: radiance Lo
+    // arriving along the bounce.
+    if (giMode == 1u || giMode == 2u) {
+        vec3 wi = cosineHemisphere(shadingN, rng);
+        vec3 dbg = vec3(0.0);
+        if (dot(wi, N) > 0.0) {
+            vec3 xs, ns, albedoS;
+            bool hit = traceBounce(hitWorld + N * 0.001, wi, xs, ns, albedoS);
+            if (giMode == 1u)
+                dbg = hit ? ns * 0.5 + 0.5 : vec3(0.0);
+            else
+                dbg = hit ? shadeBouncePoint(xs, ns, albedoS, numLights, rng) : skyRadiance(wi);
+        }
+        imageStore(albedoImage, ivec2(gl_LaunchIDEXT.xy), vec4(1.0));
+        imageStore(matIdImage,  ivec2(gl_LaunchIDEXT.xy), uvec4(matId + 1u, 0, 0, 0));
+        imageStore(depthImage,  ivec2(gl_LaunchIDEXT.xy), vec4(1.0, 0, 0, 0));
+        payloadColor = dbg;
+        return;
+    }
 
     const bool readA = (frameId & 1u) == 0u;
 
@@ -334,15 +492,109 @@ void main()
     r.hitWorld = hitWorld;
     writeResAt(pixIdx, r, !readA);
 
-    // Hemisphere ambient as a cheap stand-in for sky / multi-bounce GI —
-    // ReSTIR DI is direct-only, so without this any surface not hit by a
-    // point light is pure black. NB: raygen multiplies by albedo, so the
-    // ambient here must also be albedo-demodulated.
-    const vec3  skyColor    = vec3(0.50, 0.65, 0.85);
-    const vec3  groundColor = vec3(0.30, 0.25, 0.22);
-    const float upDot       = clamp(shadingN.z * 0.5 + 0.5, 0.0, 1.0);
-    const vec3  ambient     = mix(groundColor, skyColor, upDot) * 0.15;
-    const vec3  finalColor  = ambient + lightContrib;
+    vec3 indirect;
+    if (giMode >= 3u) {
+        // ReSTIR GI. Initial sample: one cosine bounce (source pdf cos/pi),
+        // target pHat = lum(Lo) * cos. Mode 4 adds same-pixel temporal reuse,
+        // mode 5 spatial reuse on top.
+        // Albedo-demodulated like everything here: indirect = Lo * cos * W / pi.
+        GIReservoir g;
+        g.xs = hitWorld; g.ns = N; g.Lo = vec3(0.0);
+        g.wsum = 0.0; g.M = 1; g.pHatStored = 0.0;
+
+        vec3  wi   = cosineHemisphere(shadingN, rng);
+        float cosV = dot(shadingN, wi);
+        if (cosV > 0.0 && dot(wi, N) > 0.0) {
+            vec3 xs, ns, albedoS;
+            if (traceBounce(hitWorld + N * 0.001, wi, xs, ns, albedoS)) {
+                g.xs = xs; g.ns = ns;
+                g.Lo = shadeBouncePoint(xs, ns, albedoS, numLights, rng);
+            } else {
+                g.xs = hitWorld + wi * 1e4; g.ns = -wi;   // sky: far point
+                g.Lo = skyRadiance(wi);
+            }
+            float pHat = luminance(g.Lo) * cosV;
+            if (pHat > 0.0) {
+                g.wsum       = pHat / (cosV / 3.14159265);
+                g.pHatStored = pHat;
+            }
+        }
+
+        if (giMode >= 4u) {
+            // Same pixel, gated on the DI reservoir's last-frame surface.
+            const int kGIMaxM = 10;
+            GIReservoir gp = readGIResAt(pixIdx, readA);
+            if (gp.M > kGIMaxM) {
+                gp.wsum *= float(kGIMaxM) / float(gp.M);
+                gp.M     = kGIMaxM;
+            }
+            if (gp.M > 0 && similarSurface(prev.normal, prev.depth, N, hitDepth)) {
+                float c = max(dot(shadingN, normalize(gp.xs - hitWorld)), 0.0);
+                giMerge(g, gp, luminance(gp.Lo) * c, 1.0, rng);
+            }
+        }
+
+        if (giMode >= 5u) {
+            // Spatial: neighbors' last-frame reservoirs. Each reused sample is
+            // re-checked for visibility from our point, and reweighted by the
+            // Jacobian (cos_ours / cos_theirs) * (d_theirs^2 / d_ours^2) at xs.
+            const int   kGITaps   = 3;
+            const float kGIRadius = 8.0;
+            const int   kGIMaxMs  = 10;
+            for (int t = 0; t < kGITaps; ++t) {
+                float a  = 6.28318531 * frand(rng);
+                float rr = kGIRadius * sqrt(frand(rng));
+                ivec2 nl = launchID + ivec2(vec2(cos(a), sin(a)) * rr);
+                if (nl == launchID) continue;
+                if (nl.x < 0 || nl.y < 0 || nl.x >= launchSize.x || nl.y >= launchSize.y) continue;
+                uint nPix = uint(nl.y) * uint(launchSize.x) + uint(nl.x);
+
+                Reservoir   nd = readResAt(nPix, readA);   // neighbor's surface
+                if (nd.M <= 0 || !similarSurface(nd.normal, nd.depth, N, hitDepth)) continue;
+                GIReservoir gn = readGIResAt(nPix, readA);
+                if (gn.M <= 0 || gn.pHatStored <= 0.0) continue;
+                if (gn.M > kGIMaxMs) {
+                    gn.wsum *= float(kGIMaxMs) / float(gn.M);
+                    gn.M     = kGIMaxMs;
+                }
+
+                vec3  toS  = gn.xs - hitWorld;
+                float dC   = length(toS);
+                vec3  dir  = toS / max(dC, 1e-6);
+                float cosV = dot(shadingN, dir);
+                if (cosV <= 0.0 || dot(dir, N) <= 0.0) continue;
+
+                rayQueryEXT q;
+                rayQueryInitializeEXT(q, topLevelAS,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                    0xFF, hitWorld + N * 0.001, 0.0, dir, max(dC - 0.01, 0.0));
+                while (rayQueryProceedEXT(q)) { }
+                if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                    continue;
+
+                vec3  fromN = gn.xs - nd.hitWorld;
+                float dO    = length(fromN);
+                float cosC  = abs(dot(gn.ns, -dir));
+                float cosO  = abs(dot(gn.ns, -fromN / max(dO, 1e-6)));
+                float jac   = clamp((cosC / max(cosO, 1e-4)) * (dO * dO) / max(dC * dC, 1e-8), 0.01, 100.0);
+
+                giMerge(g, gn, luminance(gn.Lo) * cosV, jac, rng);
+            }
+        }
+
+        indirect = vec3(0.0);
+        if (g.pHatStored > 0.0) {
+            float W    = g.wsum / (float(g.M) * g.pHatStored);
+            float cosF = max(dot(shadingN, normalize(g.xs - hitWorld)), 0.0);
+            indirect = g.Lo * cosF * W / 3.14159265;
+        }
+        writeGIResAt(pixIdx, g, !readA);
+    } else {
+        // Hemisphere ambient as a cheap stand-in for sky / multi-bounce GI
+        // when GI is off. Albedo-demodulated, raygen multiplies albedo back.
+        indirect = skyRadiance(shadingN);
+    }
+    const vec3 finalColor = indirect + lightContrib;
 
     // alpha=1 = real surface (miss writes 0 for sky).
     imageStore(albedoImage, ivec2(gl_LaunchIDEXT.xy), vec4(baseColor, 1.0));
