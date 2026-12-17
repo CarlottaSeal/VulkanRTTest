@@ -21,6 +21,7 @@
 
 #include <cmath>
 #include <sstream>
+#include <chrono>
 #include "Engine/Renderer/VulkanRenderer.h"
 #include "Game/NeuralDenoiser.hpp"
 #include "Game/DenoiseCapture.hpp"
@@ -84,7 +85,7 @@ Game::Game()
 			EulerAngles& o = m_player->m_orientation;
 			sscanf_s(pose, "%f %f %f %f %f", &p.x, &p.y, &p.z, &o.m_yawDegrees, &o.m_pitchDegrees);
 		}
-		fprintf(m_benchFile, "mode,frame,dt_ms,trace_ms,denoise_ms,w,h\n");
+		fprintf(m_benchFile, "mode,frame,t_s,dt_ms,trace_ms,denoise_ms,nn_sample,in,mid0,mid1,mid2,apply,temporal,w,h\n");
 	}
 	free(path);
 	free(pose);
@@ -178,12 +179,14 @@ void Game::Update()
 			g_theApp->g_isQuitting = true;
 			return;
 		}
-		if (f >= kWarmup)
+		// Warmup frames are logged too, with negative frame numbers.
 		{
 			IntVec2 dim = g_theWindow->GetClientDimensions();
-			fprintf(m_benchFile, "%u,%d,%.3f,%.3f,%.3f,%d,%d\n", m_giMode, f - kWarmup,
-			        (float)m_gameClock->GetDeltaSeconds() * 1000.f,
-			        g_theRTPath->GetTraceMsLast(), g_theRTPath->GetNeuralDenoiseMsLast(), dim.x, dim.y);
+			const float* pm = g_theRTPath->GetNeuralDenoisePassMsLast();
+			fprintf(m_benchFile, "%u,%d,%.3f,%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d\n", m_giMode, f - kWarmup,
+			        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), (float)m_gameClock->GetDeltaSeconds() * 1000.f,
+			        g_theRTPath->GetTraceMsLast(), g_theRTPath->GetNeuralDenoiseMsLast(), g_theRTPath->GetNeuralDenoiseSamples(),
+			        pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], dim.x, dim.y);
 		}
 		m_giMode = m_benchModes[phase];
 		++m_benchFrame;
