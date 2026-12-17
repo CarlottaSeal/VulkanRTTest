@@ -20,6 +20,7 @@
 #include "Engine/Renderer/Camera.hpp"
 
 #include <cmath>
+#include <sstream>
 #include "Engine/Renderer/VulkanRenderer.h"
 #include "Game/NeuralDenoiser.hpp"
 #include "Game/DenoiseCapture.hpp"
@@ -54,6 +55,39 @@ Game::Game()
 	((Player*)m_player)->m_worldCamera.SetCameraToRenderTransform(mat);
 
 	PrintGameControlToDevConsole();
+
+	char* path = nullptr;
+	char* pose = nullptr;
+	size_t len = 0;
+	_dupenv_s(&path, &len, "RT_BENCH");
+	_dupenv_s(&pose, &len, "RT_BENCH_POSE");
+	if (path && fopen_s(&m_benchFile, path, "w") == 0 && m_benchFile)
+	{
+		m_isInAttractMode = false;
+		m_freezeCamera    = true;
+		char* sync = nullptr;
+		_dupenv_s(&sync, &len, "RT_BENCH_SYNC");
+		m_syncGpuEachFrame = sync && sync[0] == '1';
+		free(sync);
+		char* modes = nullptr;
+		_dupenv_s(&modes, &len, "RT_BENCH_MODES");   // e.g. "0 3 4 5" (default), frames per mode in RT_BENCH_FRAMES
+		std::istringstream ms(modes ? modes : "0 3 4 5");
+		for (uint32_t m; ms >> m; ) m_benchModes.push_back(m);
+		free(modes);
+		char* frames = nullptr;
+		_dupenv_s(&frames, &len, "RT_BENCH_FRAMES");
+		if (frames) m_benchFrames = atoi(frames);
+		free(frames);
+		if (pose)
+		{
+			Vec3& p = m_player->m_position;
+			EulerAngles& o = m_player->m_orientation;
+			sscanf_s(pose, "%f %f %f %f %f", &p.x, &p.y, &p.z, &o.m_yawDegrees, &o.m_pitchDegrees);
+		}
+		fprintf(m_benchFile, "mode,frame,dt_ms,trace_ms,denoise_ms,w,h\n");
+	}
+	free(path);
+	free(pose);
 }
 
 Game::~Game()
@@ -130,6 +164,29 @@ void Game::Update()
 	if (g_theApp->WasKeyJustPressed('I'))
 	{
 		m_giMode = (m_giMode + 1) % 6;
+	}
+	if (m_benchFile)
+	{
+		constexpr int kWarmup = 120;
+		const int kFrames = m_benchFrames;
+		const int phase = m_benchFrame / (kWarmup + kFrames);
+		const int f     = m_benchFrame % (kWarmup + kFrames);
+		if (phase >= (int)m_benchModes.size())
+		{
+			fclose(m_benchFile);
+			m_benchFile = nullptr;
+			g_theApp->g_isQuitting = true;
+			return;
+		}
+		if (f >= kWarmup)
+		{
+			IntVec2 dim = g_theWindow->GetClientDimensions();
+			fprintf(m_benchFile, "%u,%d,%.3f,%.3f,%.3f,%d,%d\n", m_giMode, f - kWarmup,
+			        (float)m_gameClock->GetDeltaSeconds() * 1000.f,
+			        g_theRTPath->GetTraceMsLast(), g_theRTPath->GetNeuralDenoiseMsLast(), dim.x, dim.y);
+		}
+		m_giMode = m_benchModes[phase];
+		++m_benchFrame;
 	}
 
 	if (g_theDevConsole->GetMode() == OPEN_FULL)

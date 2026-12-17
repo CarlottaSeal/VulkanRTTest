@@ -47,6 +47,12 @@ public:
 	bool m_syncGpuEachFrame  = false;
 	bool m_freezeCamera      = false; // F: ignore mouse / keys for the camera
 	uint32_t m_giMode        = 0;     // I: 0 DI only, 1/2 debug bounce normals / radiance, 3 ReSTIR GI initial only, 4 + temporal, 5 + spatial
+	// RT_BENCH=<csv>: frozen camera (RT_BENCH_POSE="x y z yaw pitch"), sweeps GI modes 0/3/4/5,
+	// logs per-frame GPU times, then quits.
+	FILE* m_benchFile        = nullptr;
+	int   m_benchFrame       = 0;
+	int   m_benchFrames      = 600;
+	std::vector<uint32_t> m_benchModes;
 private:
 	mutable uint32_t m_rtFrameId = 0;
 	bool m_isSlowMo;
