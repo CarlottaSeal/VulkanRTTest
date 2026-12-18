@@ -97,13 +97,20 @@ def box5(light):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="../Run/Data/Models/denoiser_kpcn.onnx")
-    ap.add_argument("--weights", help="state_dict .pt; omit for the untrained box-filter model")
+    ap.add_argument("--weights", nargs="*", default=[],
+                    help="state_dict .pt files; omit for the untrained box-filter model. With several, "
+                         "the .weights file holds them back to back (the RT path picks one per frame) "
+                         "and the ONNX model is the first")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
 
-    model = KPCN().eval()
-    if args.weights:
-        model.load_state_dict(torch.load(args.weights, map_location="cpu"))
+    models = []
+    for path in args.weights or [None]:
+        m = KPCN().eval()
+        if path:
+            m.load_state_dict(torch.load(path, map_location="cpu"))
+        models.append(m)
+    model = models[0]
 
     dummy = torch.rand(1, 6, 64, 96)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["output"],
@@ -113,8 +120,8 @@ def main():
 
     flat = gpu_weights(model)
     wpath = args.out.replace(".onnx", ".weights")
-    flat.tofile(wpath)
-    print("wrote", wpath, f"({flat.size} floats)")
+    np.concatenate([gpu_weights(m) for m in models]).tofile(wpath)
+    print("wrote", wpath, f"({len(models)} x {flat.size} floats)")
 
     if args.check:
         x = np.random.rand(1, 6, 37, 53).astype(np.float32) * 4

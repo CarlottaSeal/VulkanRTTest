@@ -1,0 +1,14 @@
+200 captured, 178 kept, 161 train / 17 val, loaded in 8s
+step   500  loss 0.0198  val PSNR noisy 16.30 box 24.05 model 26.70  (13s)  saved
+step  1000  loss 0.0162  val PSNR noisy 16.30 box 24.05 model 27.17  (26s)  saved
+step  1500  loss 0.0162  val PSNR noisy 16.30 box 24.05 model 27.58  (38s)  saved
+step  2000  loss 0.0176  val PSNR noisy 16.30 box 24.05 model 27.82  (50s)  saved
+step  2500  loss 0.0146  val PSNR noisy 16.30 box 24.05 model 27.93  (63s)  saved
+step  3000  loss 0.0131  val PSNR noisy 16.30 box 24.05 model 28.01  (75s)  saved
+step  3500  loss 0.0161  val PSNR noisy 16.30 box 24.05 model 27.98  (87s)
+step  4000  loss 0.0139  val PSNR noisy 16.30 box 24.05 model 28.16  (100s)  saved
+step  4500  loss 0.0159  val PSNR noisy 16.30 box 24.05 model 28.19  (112s)  saved
+step  5000  loss 0.0185  val PSNR noisy 16.30 box 24.05 model 28.22  (124s)  saved
+step  5500  loss 0.0141  val PSNR noisy 16.30 box 24.05 model 28.23  (137s)  saved
+step  6000  loss 0.0113  val PSNR noisy 16.30 box 24.05 model 28.23  (149s)  saved
+best val PSNR 28.23 dB -> runs/kpcn_gi0.pt

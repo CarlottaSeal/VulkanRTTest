@@ -1,6 +1,7 @@
 """Train the KPCN on a denoise_capture set.
 
     python train_kpcn.py --data ../Run/Data/DenoiseSet --out runs/kpcn.pt
+    python train_kpcn.py --data ../Run/Data/DenoiseSet --eval runs/kpcn.pt   # val PSNR only
 
 Samples whose noisy frame is already close to the clean one (lights don't
 reach that pose, PSNR > 40 dB) are dropped. The last 10% of the remaining
@@ -79,6 +80,7 @@ def main():
     ap.add_argument("--crop", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--eval", help="state_dict .pt: report val PSNR on --data and exit")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -94,6 +96,11 @@ def main():
 
     model = KPCN().to(device)
     box = KPCN().to(device).eval()  # zero-init last layer = 5x5 box filter
+    if args.eval:
+        model.load_state_dict(torch.load(args.eval, map_location=device))
+        p_noisy, p_box, p_model = evaluate(model.eval(), box, val, device)
+        print(f"{args.eval} on {args.data}: val PSNR noisy {p_noisy:.2f} box {p_box:.2f} model {p_model:.2f}")
+        return
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps)
 

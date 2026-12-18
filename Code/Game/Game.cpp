@@ -277,6 +277,7 @@ void Game::Render() const
 	const bool gpuDenoise = !capturing && !giDebug && m_useDenoiser && m_denoiseOnGpu && g_theRTPath->HasNeuralDenoiser();
 	if (gpuDenoise)
 	{
+		g_theRTPath->SetNeuralDenoiseModel(m_giMode >= 3 ? 1 : 0);   // weights file: DI-trained, then GI-trained
 		g_theRTPath->RunNeuralDenoise(cmd);
 	}
 	else
