@@ -1,107 +1,122 @@
 # ReSTIR GI in VulkanRTTest
 
-Tracks the per-step build of one-bounce diffuse GI via ReSTIR on top of
-the shipped DI + SVGF path. Reference: Ouyang et al. 2021 — *ReSTIR GI:
-Path Resampling for Real-Time Path Tracing*. Pairs with `restir.md`.
+One-bounce diffuse GI via ReSTIR on top of ReSTIR DI and the KPCN
+denoiser. Reference: Ouyang et al. 2021, *ReSTIR GI: Path Resampling for
+Real-Time Path Tracing*. Pairs with `restir.md` (DI).
 
 ## Goal
 
-After ReSTIR DI converged the direct lighting, the dark corners and
-unlit surfaces still look flat — only the hemispheric ambient stand-in
-fills them. ReSTIR GI replaces that stand-in with one-bounce indirect:
-shoot a cosine-weighted ray from each visible point, shade the second
-hit with a cheap 1-spp NEE, and reuse the resulting "sample paths"
-spatiotemporally so the noise is denoiser-tractable.
+ReSTIR DI converges the direct light, but surfaces no light reaches only
+got a flat hemisphere ambient. ReSTIR GI replaces it with one bounce:
+shoot a cosine-weighted ray from each visible point, shade the bounce hit
+cheaply, and reuse the resulting sample paths over time and space so the
+noise is something the denoiser can handle.
 
-## Scope (intentional)
+## Scope
 
-- **One bounce, diffuse only.** Multi-bounce / glossy is [[project_luminagi_tdd]]
-  / [[project_luminagi_cudaref]]'s territory.
-- **Sample point shaded with 1-spp NEE** (random light + 1 shadow ray).
-  No nested ReSTIR DI at the sample point.
-- **Additive to DI**, runs through the same TAA → A-Trous → composite
-  chain. Step G6 splits into a separate denoiser only if the combined
-  chain visibly smears DI.
+- **One bounce, diffuse only.** Glossy and multi-bounce are left to
+  LuminaGI / LuminaGI-CudaRef.
+- **Bounce point shaded with one light sample** (random light + one
+  shadow ray) plus the sky term. No nested ReSTIR DI at the bounce point,
+  no texture fetch there (material color only).
+- **Added to DI** in the same closesthit, denoised by the same KPCN with
+  its own model.
 
-## Pipeline overview
+## Per frame, in closesthit (after DI)
 
 ```
-per-frame, in closesthit (after DI shading):
-  wi = cosineHemi(shadingN)
-  trace 1-bounce inline rayQuery → xs, ns, albedo_s   (or miss → sky)
-  Lo = shadeSamplePoint(xs, ns, albedo_s)             (or skyHemi(wi))
-  build current GI reservoir from (xs, ns, Lo)
-  temporal merge with prev pixel's GI reservoir       (surface-gated)
-  spatial merge with K neighbors' GI reservoirs       (Jacobian)
-  giLight = Lo * cosTheta_v * W / π
-  payloadColor = diLight + giLight + ambient
+wi = cosineHemisphere(shadingN)
+trace bounce (inline rayQuery) → xs, ns, albedo_s      (miss → sky point)
+Lo = shadeBouncePoint(xs, ns, albedo_s)                (miss → skyRadiance(wi))
+initial GI reservoir: wsum = pHat / (cos/π), pHat = luminance(Lo) · cos
+mode ≥ 4: temporal merge with last frame's reservoir, same pixel
+          (M cap 10, gated by the DI reservoir's surface test)
+store reservoir                                         ← before spatial
+mode 5:   merge 3 neighbors (8 px disk), each with a visibility ray from
+          our point and the Jacobian (cosC/cosO)·(dO²/dC²), clamped [0.01, 100]
+indirect = Lo · cos · W / π,  W = wsum / (M · pHat)
 ```
 
-## GI reservoir layout — 48B (12 ints, matches DI slot)
+Everything is albedo-demodulated; the visible-point albedo goes back on
+after denoising (in raygen when the denoiser is off).
+
+## GI reservoir: 48 B (12 ints)
 
 ```
 struct GIReservoir {
-    vec3  xs;          // sample-point world pos
+    vec3  xs;          // bounce point
     float wsum;
-    vec3  ns;          // sample-point normal
+    vec3  ns;          // bounce normal
     int   M;
-    vec3  Lo;          // outgoing radiance at xs toward xv
-    float pHatStored;  // target fn at acceptance — for unbiased reuse
+    vec3  Lo;          // outgoing radiance at xs
+    float pHatStored;  // target at the pixel that holds it
 };
 ```
 
-Visible point `xv` / `nv` are re-derived from the primary hit each
-frame, so they don't live in the reservoir. Marshalled as `int[12]`
-ping-pong SSBOs at bindings 20/21, same `floatBitsToInt` /
-`intBitsToFloat` pattern as the DI reservoirs at 13/14.
+The visible point comes from this frame's primary hit, so it isn't
+stored. Ping-pong SSBOs at bindings 19/20, same `floatBitsToInt` packing
+as the DI reservoirs at 13/14.
 
 ## Steps
 
-| #  | Status | What |
-|----|--------|------|
-| G0 | TODO   | Engine: bindings 20/21 in DSL + pool, descriptor writes, alloc + zero-init in `RecreateOutput`, destroy in `Shutdown`. Shader declares the bindings (no logic yet). Validation clean, image unchanged. |
-| G1 | TODO   | closesthit: cosine-hemisphere sample around `shadingN`, inline rayQuery 1-bounce. Debug visualize by overwriting `payloadColor = ns_s * 0.5 + 0.5` — should look like a shaded view "behind walls". |
-| G2 | TODO   | Shade sample point with 1-light NEE + hemi ambient; sky-miss path returns `skyHemi(wi)`. Debug `payloadColor = Lo` — much darker than DI, colored where bounces are colored. |
-| G3 | TODO   | Build single-frame GI reservoir (M=1), write to ping/pong, integrate `giLight = Lo * cos * W / π` into `payloadColor`. Baseline 1-spp ReSTIR GI estimator. Expect heavy noise. |
-| G4 | TODO   | Temporal merge same-pixel, gated by the DI reservoir's `prev.normal/prev.depth` (already loaded — free check). M-clamp = 10. Mild rotation ghosting expected (no reprojection in v0). |
-| G5 | TODO   | Spatial merge — 3 taps, radius 8 px, Jacobian `(cosC/cosO)*(dO²/dC²)` clamped `[0.01, 100]`. Flat regions smooth, edges stay sharp. |
-| G6 | OPT    | Split GI denoise (own history image, own atrous pass, composite adds `albedo * giFiltered`). Gated on measured DI smearing — skip if combined chain holds up. |
-| G7 | TODO   | README + restir.md scope sections + memory: "DI-only" → "DI + 1-bounce diffuse GI". Re-measure FPS, log in README. |
+| # | What | State |
+|---|---|---|
+| G0 | Reservoir buffers, descriptors, GI mode in the camera UBO | done |
+| G1 | Bounce ray, debug view of bounce normals | done |
+| G2 | Bounce shading, debug view of bounce radiance | done |
+| G3 | Single-sample GI reservoir into the image | done |
+| G4 | Temporal reuse | done |
+| G5 | Spatial reuse with Jacobian and visibility | done |
+| G6 | KPCN recaptured and retrained on GI noise, model per mode | done |
+| G7 | Reference renderer and bias measurement | done |
+| G8 | Re-timing and docs | done |
+
+## What the measurements showed
+
+- **Geometry in system RAM.** Vertex, index, UV and material buffers were
+  host-visible, which on the 5070 Ti machine means system RAM. Primary
+  rays hid it; incoherent bounce rays read across PCIe and GI tracing
+  took 60–100 ms at 3456×1728. Found by bisecting the shader's fetches;
+  device-local buffers brought it to 8–10 ms.
+- **Spatial reuse feedback.** The first version stored the reservoir
+  after spatial reuse, so the next frame's taps read already-shared
+  samples again. With Jacobians up to 100 this ran away on 2 of 20 test
+  poses (energy 23× and 159× the reference with the firefly clamp off;
+  with it on, only a few dozen pixels showed). Storing before spatial
+  reuse brought the energy to 1.001 of the reference.
+- **Bias.** With the clamp off, 1 sample / temporal / temporal + spatial
+  are all within 1% of the reference energy. With it on (the default)
+  they lose 28–34%, nearly all near the lights.
+- **Denoising.** Spatial reuse raises the 512-frame mean from 30.0 to
+  33.9 dB but the denoised result only from 28.5 to 28.75 dB; the GI
+  model also loses ~1 dB on GI-off frames, hence one model per mode.
+  Numbers in the README.
 
 ## Known issues / decisions
 
-- **Sample-point shading uses material color only**, no UV/texture
-  fetch at the secondary hit. SVGF's spatial filter hides the missing
-  detail; texture fetch would double the closesthit cost for negligible
-  visual win.
-- **`pHat = luminance(Lo) * cosTheta_v`** — chrominance deliberately
-  out of the target so reservoirs don't bias toward red samples. The
-  atrous chrominance edge stop already handles hue variance downstream.
-- **No motion-vector reprojection for GI temporal in v0** — same-pixel
-  only, surface-gated. Reprojection is gated on whether rotation
-  ghosting is bad enough to bother.
-- **Surface-similarity gate reused from DI** — `dot(N,N') > 0.99` and
-  `|Δd|/d < 1%`. Tight on purpose; loose gates darken Jacobian-clamped
-  edges.
-- **`Lo` carries sample-point albedo** (from `albedo_s/π` inside
-  `shadeSamplePoint`); the visible-point albedo is multiplied later by
-  composite. So the integration step emits `Lo * cos * W / π` un-modulated
-  — if you also multiply by the visible-point albedo here you get a
-  double-modulate.
-- **Memory cost**: 48B × W × H × 2 = ~122 MB at 1600×800. DI uses the
-  same already, total ~244 MB for reservoirs.
+- **`pHat = luminance(Lo) · cos`**, chrominance left out so reservoirs
+  don't favor one hue.
+- **No reprojection** for GI temporal reuse; same pixel, surface-gated.
+  Stops helping while the camera moves.
+- **Surface gate shared with DI**: `dot(N, N') > 0.99` and depth within
+  1%.
+- **Firefly clamp** at 4 in raygen, on the sum of direct and indirect.
+  It is the main source of bias; without it temporal reuse keeps
+  fireflies alive for many frames.
+- **Memory**: 48 B × W × H × 2 for GI reservoirs, the same again for DI.
 
 ## Files
 
-- `Engine/Code/Engine/Renderer/VulkanRTPath.{h,cpp}` — bindings 20/21,
-  alloc, descriptor writes, resize hook, destroy.
-- `Run/Data/Shaders/Vulkan/rt/closesthit.rchit` — GI block, helpers,
-  marshalling.
-- `README.md`, `docs/restir.md`, memory — scope language (step G7).
+- `Engine/Code/Engine/Renderer/VulkanRTPath.{h,cpp}`: bindings 19/20,
+  allocation, GI and reference mode in the camera UBO.
+- `Run/Data/Shaders/Vulkan/rt/closesthit.rchit`: GI block, reference
+  shading, helpers.
+- `Code/Game/DenoiseCapture.*`, `ml/eval_bias.py`: capture with
+  reference phase, evaluation.
 
-## Deferred
+## Not done
 
-- Glossy GI (GGX importance sampling + view-dependent Jacobian).
+- Glossy GI (GGX sampling, view-dependent Jacobian).
 - Multi-bounce path reuse (GRIS).
-- Per-pixel GI variance / separate GI atrous (G6 — gated on need).
-- Motion-vector reprojection for GI temporal (gated on observed ghosting).
+- Motion-vector reprojection for temporal reuse.
+- The à-trous KPCN head on GI data.

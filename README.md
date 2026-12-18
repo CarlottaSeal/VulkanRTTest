@@ -1,18 +1,17 @@
 # VulkanRTTest
 
-Real-time direct lighting with **ReSTIR DI** on Vulkan KHR ray tracing,
-denoised by a small **kernel-predicting network (KPCN)** that was trained
-on captures from this renderer and runs as hand-written Vulkan compute
-shaders, the middle layers on the tensor cores. Crytek Sponza, 16 colored
-point lights, ~130 FPS at 1728×864 on an RTX 4080 Laptop.
+Real-time **ReSTIR DI** and one-bounce **ReSTIR GI** on Vulkan KHR ray
+tracing, denoised by a small **kernel-predicting network (KPCN)** that was
+trained on captures from this renderer and runs as hand-written Vulkan
+compute shaders, the middle layers on the tensor cores. Crytek Sponza,
+16 colored point lights, ~215 FPS with GI at 1728×864 on an RTX 5070 Ti.
 
 Built on the [Igloo Engine](https://github.com/CarlottaSeal/IglooEngine).
 Sibling of [Tessera](https://github.com/CarlottaSeal/Tessera) (the
 tile-deferred / TBR demo).
 
-**Scope**: direct illumination only. Indirect / GI is out of scope —
-unlit pixels get a small hemisphere ambient stand-in. For real
-multi-bounce, see
+**Scope**: direct light plus one diffuse bounce. Glossy and multi-bounce
+indirect are out of scope; see
 [LuminaGI](https://github.com/CarlottaSeal/IglooEngine) (real-time
 DX12, Lumen-style cards + SDF) or
 [LuminaGI-CudaRef](https://github.com/CarlottaSeal/LuminaGI-CudaRef)
@@ -20,21 +19,23 @@ DX12, Lumen-style cards + SDF) or
 
 ## Status
 
-- **Done**: ReSTIR DI, the GPU neural denoiser with tensor-core middle
-  layers, temporal stabilization.
+- **Done**: ReSTIR DI, ReSTIR GI (one bounce, temporal + spatial reuse),
+  the GPU neural denoiser with tensor-core middle layers and one model per
+  lighting mode, temporal stabilization, a reference renderer and a
+  script that measures error and bias against it.
 - **Trained, not yet integrated**: a three-stage à-trous kernel head
   (dilations 1 / 2 / 4, 29×29 reach) reached 30.08 dB validation PSNR vs
-  28.30 dB for the single 5×5 kernel. The engine and shader side is
-  written; it still needs a run in the app before it is committed.
-- **Open**: the root cause of the stalls (see *Known issues*).
+  28.30 dB for the single 5×5 kernel, on the DI-only data. The engine and
+  shader side is written; it still needs a run in the app.
+- **Open**: the root cause of the denoiser stalls (see *Known issues*).
 
-Development was paused in November 2026 because the RTX 4080 Laptop it
-ran on kept dropping off the PCIe bus under sustained load (three times in
-36 hours, WHEA 17 PCIe errors on the GPU's root port each time). All
-numbers below are from that machine.
+Development paused in November 2026 because the RTX 4080 Laptop it ran on
+kept dropping off the PCIe bus under sustained load, and resumed in
+December 2026 on an RTX 5070 Ti desktop. Numbers are from the 5070 Ti
+unless marked.
 
-The previous version of this project denoised with SVGF. It was removed
-in November 2026 and is only in the git history.
+The first version of this project denoised with SVGF. It was removed in
+November 2026 and is only in the git history.
 
 ## What's in here
 
@@ -48,26 +49,53 @@ in November 2026 and is only in the git history.
   visible samples, so no final shadow ray is needed
 - ~13 shadow rays / pixel (8 RIS + 1 temporal + 4 spatial)
 
+**ReSTIR GI** (same shader, after Ouyang et al. 2021)
+- One cosine-sampled bounce ray per pixel. The hit point is shaded with
+  the sky term plus one random light and its shadow ray; texture detail
+  at the bounce is skipped (material color only)
+- GI reservoir holds the bounce point, its normal and outgoing radiance;
+  target `pHat = luminance(Lo) · cos`
+- Temporal reuse from the same pixel (M capped at 10), gated by the DI
+  reservoir's surface test. Spatial reuse: 3 taps in an 8 px disk, each
+  checked for visibility from the current point and reweighted by the
+  solid-angle Jacobian (clamped to [0.01, 100])
+- The reservoir is stored before spatial reuse, as in the paper. Storing
+  the spatial result let it feed the next frame's taps; the reference
+  comparison below caught that loop running away on 2 of 20 poses
+- `I` cycles GI off / two debug views / 1 sample / + temporal /
+  + temporal and spatial
+
 **Neural denoiser** (`kpcn_*.comp`, `Engine/.../VulkanRTPath.cpp`, `ml/`)
 - Input: log1p of the albedo-demodulated noisy light + albedo. Four 3×3
   conv layers (32 channels), a 1×1 conv to 25 logits, softmax → a 5×5
   kernel per pixel applied to the linear noisy light. Untrained it is a
   box filter, which the exporter checks
-- Training data from the in-app `denoise_capture` console command: 200
-  random poses, noisy frame vs the mean of 512 frames (7.8 GB, not in git).
-  L1 on log1p, AdamW, ~4 minutes
+- Training data from `denoise_capture` (console, or `RT_CAPTURE`
+  unattended): 200 random poses per lighting mode, noisy frame vs the
+  mean of 512 frames (~8 GB per set, not in git). L1 on log1p, AdamW,
+  ~3 minutes
+- Two models in one weights file: one trained with GI off, one on GI with
+  temporal + spatial reuse. The GI model loses 0.9 dB on GI-off frames, so
+  the frame picks the model by GI mode
 - GPU path: fp16 activations ping-ponged between two buffers; one
   descriptor set layout for every pass. Middle layers as an implicit GEMM
   with `VK_KHR_cooperative_matrix` (16×16×16 fp16, fp32 accumulate):
   bias preloaded into the accumulator, results stored straight to memory,
   ReLU deferred to the next pass's load. Checked against the fp32 shader
   on a 64-row readback (max abs diff 2e-3)
-- CPU path (ONNX Runtime, `G`) kept for comparison, ~1 s/frame
+- CPU path (ONNX Runtime, `G`) kept for comparison, GI-off model only
 - Temporal pass: reprojection through the reservoir's hit position and
   last frame's camera, eye-distance disocclusion test, YCoCg clip (luma
   1.25σ, chroma 2.5σ), per-pixel history length; with the camera still,
   unclipped same-pixel history up to 64 frames. Then albedo
   remodulation and a luminance-preserving Reinhard
+
+**Reference and bias measurement** (`ml/eval_bias.py`)
+- A reference shading mode: every light with its own shadow ray, and with
+  GI four cosine bounces per frame, each shaded by every light. No firefly
+  clamp. `RT_CAPTURE_REF=<frames>` averages it after each captured pose
+- Poses are drawn from a fixed sequence; `RT_CAPTURE_SKIP=200` moves past
+  the ones the training sets used
 
 **Scene** (`Code/Game/App.cpp`)
 - Crytek Sponza (~270K tris, 25 mats), inline OBJ / MTL parse
@@ -75,55 +103,97 @@ in November 2026 and is only in the git history.
 - Mipmap chain generated on GPU via a `vkCmdBlitImage` chain; mip level
   in closesthit picked from hit distance (RT has no derivatives)
 - 16 colored point lights from a 7-color saturated palette
+- Geometry, UVs, material tables and lights in device-local memory
+
+## Accuracy
+
+20 poses not in any training set, 1728×864. The reference is averaged
+over 1024 frames; the ReSTIR mean over 512. PSNR (dB, peak 1) on pixels
+whose reference is ≤ 1, sky excluded; KPCN with the model the app uses
+for that mode:
+
+| mode | 1 frame | ReSTIR mean | KPCN | energy vs ref |
+|---|---|---|---|---|
+| GI off | 21.89 | 34.36 | 30.27 | 0.780 |
+| GI, 1 sample | 10.38 | 29.38 | 22.28 | 0.658 |
+| GI, temporal | 15.87 | 30.02 | 28.54 | 0.712 |
+| GI, temporal + spatial | 17.58 | 33.90 | 28.75 | 0.720 |
+
+- The missing energy is the firefly clamp (`min(color, 4)` in raygen):
+  6–8% of pixels sit near a light with a reference above 4. With the clamp
+  off, every mode's ReSTIR mean lands within 1% of the reference energy,
+  so the biased (1/M) reuse itself costs little here. Without the clamp
+  temporal reuse keeps fireflies alive for many frames, so it stays on
+- Spatial GI reuse gains 3.9 dB in the 512-frame mean but only 0.2 dB
+  after denoising, likely because the shared samples make the noise
+  correlated across neighbors, which a 5×5 kernel can't average out
 
 ## Performance
 
-RTX 4080 Laptop, 1728×864, GPU timestamps:
+RTX 5070 Ti, 1728×864, GPU timestamps, waiting for the GPU every frame
+(`L`), medians over 3 × 600 frames:
 
-| pass | time |
-|---|---|
-| TraceRays (ReSTIR DI) | 4.0–4.6 ms |
-| conv_in | 0.57 ms |
-| conv_mid ×3 (tensor cores) | 3 × 0.58 ms |
-| apply | 0.41 ms |
-| temporal | 0.27 ms |
-| **frame** | **~7.6 ms (~130 FPS)** |
+| pass | GI off | GI 1 sample | GI temporal | GI temporal + spatial |
+|---|---|---|---|---|
+| TraceRays | 1.45 ms | 1.91 ms | 1.92 ms | 2.23 ms |
+| denoiser | 2.67 ms | 2.67 ms | 2.67 ms | 2.68 ms |
+| **frame** | **4.66 ms** | **5.17 ms** | **5.18 ms** | **5.53 ms** |
 
-TraceRays was timed with 16 candidates and 6 spatial taps (~23 shadow
-rays / pixel), before the current defaults; not re-timed since.
+Denoiser passes: conv_in 0.46, conv_mid 3 × 0.59 (tensor cores), apply
+0.31, temporal 0.12 ms. Without the per-frame wait, frames are 4.1–4.6 ms
+(~215–245 FPS).
 
-The denoiser went 13.7 → 7.0 → 3.1 → 3.0 ms: shared-memory tiles with
-2×2 register blocking, then cooperative matrices, then the same tiling
-for conv_in. The first cooperative-matrix version was slower than the
-fp32 shader (2.25 vs 1.95 ms per layer: 47 KB of shared memory left two
-workgroups per SM, and a 16-way bank conflict in the epilogue); the
-fixes above took it to 0.58 ms. Each middle layer now moves ~190 MB,
-close to the memory bandwidth limit.
+The geometry and material buffers used to live in host-visible memory
+(the first memory type that matched), which on this machine is system
+RAM. Primary rays read them coherently and hid it; incoherent GI bounce
+rays read them across PCIe, and GI tracing took 60–100 ms at 3456×1728.
+In device-local memory it takes 8–10 ms there.
+
+The denoiser went 13.7 → 7.0 → 3.1 → 3.0 ms on the RTX 4080 Laptop:
+shared-memory tiles with 2×2 register blocking, then cooperative
+matrices, then the same tiling for conv_in. The first
+cooperative-matrix version was slower than the fp32 shader (2.25 vs
+1.95 ms per layer: 47 KB of shared memory left two workgroups per SM, and
+a 16-way bank conflict in the epilogue); the fixes above took it to
+0.58 ms. Each middle layer moves ~190 MB, close to the memory bandwidth
+limit.
 
 ## Known issues
 
-- **Intermittent denoiser stalls.** For ~5 frames at a time the
-  denoiser passes take 20–70× longer (20 FPS or less), mostly in the
-  first ~30 s of load. Nsight Systems GPU metrics show DRAM writes pinned
-  at ~90% of peak with SM issue at 2%, clocks unchanged, while the ray
-  tracing pass in the same frame runs normally. Ruled out: input,
-  other processes, paging, power, allocation layout, memory clock.
-  Leaving the GPU a short idle gap every frame (`L`) made them rarer.
-  Possibly the GPU fault above.
-- ReSTIR temporal reuse reads the same pixel, without reprojection, so
-  it stops helping while the camera moves.
+- **Intermittent denoiser stalls.** Within the first ~30 s, bursts of
+  about 5–15 frames where the denoiser passes take 10–20× longer
+  (frames of 20–40 ms); the ray tracing pass in the same frames runs
+  normally. Seen on both the 4080 Laptop and the 5070 Ti, so not the
+  laptop's PCIe fault. The slowdown scales with activation-buffer
+  traffic: writes drop to a few percent of normal bandwidth. Ruled out:
+  stale timestamps, OS paging, host-visible inputs, power, memory clock.
+  Waiting for the GPU every frame (`L`) avoided them in the benchmark
+  runs.
+- DI and GI temporal reuse read the same pixel, without reprojection, so
+  they stop helping while the camera moves.
 
 ## Controls
 
 | key | action |
 |---|---|
+| `I` | GI mode: off / bounce normals / bounce radiance / 1 sample / + temporal / + spatial |
 | `B` | denoiser on / off |
 | `G` | denoise on GPU (Vulkan compute) / CPU (ONNX Runtime) |
 | `M` | GPU denoiser mid layers: tensor cores / fp32 shader |
 | `L` | wait for the GPU every frame (default off; can avoid intermittent denoiser stalls) |
+| `F` | freeze the camera |
 | WASD + mouse | fly camera (Igloo: x-forward, y-left, z-up) |
 | `ESC` | quit |
 | ` ` ` (backtick) | dev console |
+
+Unattended runs, by environment variable:
+
+| variable | effect |
+|---|---|
+| `RT_WINDOW=1728x864` | client size |
+| `RT_GI=<0-5>` | starting GI mode |
+| `RT_BENCH=<csv>` | per-frame GPU times for each mode in `RT_BENCH_MODES` (`RT_BENCH_SYNC`, `_FRAMES`, `_POSE`), then quit |
+| `RT_CAPTURE=<dir>` | training / evaluation capture (`RT_CAPTURE_POSES`, `_FRAMES`, `_REF`, `_SKIP`, `RT_NOCLAMP`), then quit |
 
 ## Build
 
@@ -139,7 +209,8 @@ Vulkan extensions used:
 `VK_EXT_descriptor_indexing`,
 `VK_KHR_cooperative_matrix` (+ 16-bit storage and shaderFloat16).
 
-Training: `ml/train_kpcn.py` and `ml/export_kpcn.py` (PyTorch, CUDA).
+Training and evaluation: `ml/train_kpcn.py`, `ml/export_kpcn.py`,
+`ml/eval_bias.py` (PyTorch, CUDA).
 
 ## Sponza assets
 
@@ -152,7 +223,9 @@ Place `sponza.obj` + `sponza.mtl` + the `textures/` directory under
 - Bitterli, Wyman, Pharr, Shirley, Lefohn, Jarosz. *Spatiotemporal
   Reservoir Resampling for Real-Time Ray Tracing with Dynamic Direct
   Lighting*. SIGGRAPH 2020.
+- Ouyang, Liu, Kettunen, Pharr, Pantaleoni. *ReSTIR GI: Path Resampling
+  for Real-Time Path Tracing*. HPG 2021.
 - Bako et al. *Kernel-Predicting Convolutional Networks for Denoising
   Monte Carlo Renderings*. SIGGRAPH 2017.
 - Schied et al. *Spatiotemporal Variance-Guided Filtering*. HPG 2017
-  (the previous denoiser, removed).
+  (the first denoiser, removed).
