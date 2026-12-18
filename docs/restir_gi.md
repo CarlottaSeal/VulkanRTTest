@@ -18,7 +18,7 @@ noise is something the denoiser can handle.
   LuminaGI / LuminaGI-CudaRef.
 - **Bounce point shaded with one light sample** (random light + one
   shadow ray) plus the sky term. No nested ReSTIR DI at the bounce point,
-  no texture fetch there (material color only).
+  albedo there is the diffuse texture at mip 5, no normal map.
 - **Added to DI** in the same closesthit, denoised by the same KPCN with
   its own model.
 

@@ -51,8 +51,8 @@ November 2026 and is only in the git history.
 
 **ReSTIR GI** (same shader, after Ouyang et al. 2021)
 - One cosine-sampled bounce ray per pixel. The hit point is shaded with
-  the sky term plus one random light and its shadow ray; texture detail
-  at the bounce is skipped (material color only)
+  the sky term plus one random light and its shadow ray; its albedo is
+  the diffuse texture at a coarse mip (5), no normal map
 - GI reservoir holds the bounce point, its normal and outgoing radiance;
   target `pHat = luminance(Lo) · cos`
 - Temporal reuse from the same pixel (M capped at 10), gated by the DI
@@ -142,6 +142,42 @@ RTX 5070 Ti, 1728×864, GPU timestamps, waiting for the GPU every frame
 Denoiser passes: conv_in 0.46, conv_mid 3 × 0.59 (tensor cores), apply
 0.31, temporal 0.12 ms. Without the per-frame wait, frames are 4.1–4.6 ms
 (~215–245 FPS).
+
+### Where the trace time goes
+
+Measured by removing one piece of work at a time from the shader,
+3456×1728, trace time GI off / GI temporal + spatial:
+
+| removed | trace |
+|---|---|
+| nothing | 6.3 / 9.7 ms |
+| DI visibility rays (13 per pixel) | 1.8 / 5.4 ms |
+| GI spatial visibility rays (3) | – / 8.5 ms |
+| the whole GI bounce ray | – / 8.5 ms |
+| the shadow ray at the bounce point | – / 9.2 ms |
+| texture fetch at the bounce point | – / 9.7 ms |
+| texture and normal map at the primary hit | 6.3 / 9.7 ms |
+
+The DI visibility rays are about 70% of the trace. The incoherent part
+(the bounce ray and what hangs off it) is 1–2.5 ms, so shader execution
+reordering has little to work with, and it can't reorder the inline ray
+queries used here anyway. `PREFER_FAST_TRACE` is worth 9% over
+`PREFER_FAST_BUILD` or no flag (6.3 vs 6.9 ms).
+
+Cutting DI visibility rays doesn't pay off in this scene. The lights sit
+among the colonnades, so from a given point many of them are blocked, and
+a target without visibility keeps picking those. At 1728×864, on the 20
+held-out poses:
+
+| DI variant | trace (3456×1728) | 1 frame | KPCN vs reference |
+|---|---|---|---|
+| 8 candidates, visibility in the target (shipped) | 6.3 ms | 21.9 dB | 30.3 dB |
+| 4 candidates, visibility in the target | 4.6 ms | 19.5 dB | 24.3 dB (retrained) |
+| 8 candidates, no visibility, one shadow ray on the chosen light | 1.8 ms | 13.9 dB | – |
+
+The last variant zeroes `wsum` when the chosen light turns out occluded
+but keeps the reservoir's M, so reuse still counts it; dropping M along
+with the weight made the image 1.37× too bright.
 
 The geometry and material buffers used to live in host-visible memory
 (the first memory type that matched), which on this machine is system
