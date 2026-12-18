@@ -243,6 +243,14 @@ vec3 shadeBouncePoint(vec3 xs, vec3 ns, vec3 albedoS, uint numLights, inout uint
     return albedoS * E;
 }
 
+// Reference version of shadeBouncePoint: every light with its own shadow ray.
+vec3 shadeBouncePointAll(vec3 xs, vec3 ns, vec3 albedoS, uint numLights) {
+    vec3 E = skyRadiance(ns);
+    for (uint i = 0u; i < numLights; ++i)
+        E += pHatVisible(int(i), xs, ns) * lbuf.d[i*2u + 1u].rgb;
+    return albedoS * E;
+}
+
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 struct GIReservoir {
@@ -379,6 +387,36 @@ void main()
         imageStore(matIdImage,  ivec2(gl_LaunchIDEXT.xy), uvec4(matId + 1u, 0, 0, 0));
         imageStore(depthImage,  ivec2(gl_LaunchIDEXT.xy), vec4(1.0, 0, 0, 0));
         payloadColor = dbg;
+        return;
+    }
+
+    // Reference for bias measurement (averaged over frames on the CPU): every
+    // light with its own shadow ray, and for refMode 2 four cosine bounces
+    // each shaded by every light. Leaves the reservoirs alone. refMode 3 is
+    // the normal path without the firefly clamp (raygen).
+    const uint refMode = floatBitsToUint(cam.misc.w) & 0x3FFFFFFFu;
+    if (refMode == 1u || refMode == 2u) {
+        vec3 direct = vec3(0.0);
+        for (uint i = 0u; i < numLights; ++i)
+            direct += pHatVisible(int(i), hitWorld, shadingN) * lbuf.d[i*2u + 1u].rgb;
+        vec3 ind = vec3(0.0);
+        if (refMode == 2u) {
+            const int kRefBounces = 4;
+            for (int s = 0; s < kRefBounces; ++s) {
+                vec3 wi = cosineHemisphere(shadingN, rng);
+                if (dot(wi, N) <= 0.0) continue;
+                vec3 xs, ns, albedoS;
+                ind += traceBounce(hitWorld + N * 0.001, wi, xs, ns, albedoS)
+                       ? shadeBouncePointAll(xs, ns, albedoS, numLights) : skyRadiance(wi);
+            }
+            ind /= float(kRefBounces);
+        } else {
+            ind = skyRadiance(shadingN);
+        }
+        imageStore(albedoImage, ivec2(gl_LaunchIDEXT.xy), vec4(baseColor, 1.0));
+        imageStore(matIdImage,  ivec2(gl_LaunchIDEXT.xy), uvec4(matId + 1u, 0, 0, 0));
+        imageStore(depthImage,  ivec2(gl_LaunchIDEXT.xy), vec4(1.0, 0, 0, 0));
+        payloadColor = direct + ind;
         return;
     }
 
@@ -534,6 +572,11 @@ void main()
             }
         }
 
+        // Stored before spatial reuse (as in Ouyang et al.): writing the
+        // spatial result back lets it feed the next frame's taps, and with
+        // Jacobians up to 100 that loop can run away.
+        writeGIResAt(pixIdx, g, !readA);
+
         if (giMode >= 5u) {
             // Spatial: neighbors' last-frame reservoirs. Each reused sample is
             // re-checked for visibility from our point, and reweighted by the
@@ -588,7 +631,6 @@ void main()
             float cosF = max(dot(shadingN, normalize(g.xs - hitWorld)), 0.0);
             indirect = g.Lo * cosF * W / 3.14159265;
         }
-        writeGIResAt(pixIdx, g, !readA);
     } else {
         // Hemisphere ambient as a cheap stand-in for sky / multi-bounce GI
         // when GI is off. Albedo-demodulated, raygen multiplies albedo back.

@@ -70,7 +70,7 @@ Game::Game()
 	// Unattended runs, configured by environment variables:
 	//   RT_GI=<0-5>       starting GI mode
 	//   RT_BENCH=<csv>    see m_benchFile
-	//   RT_CAPTURE=<dir>  denoise_capture with RT_CAPTURE_POSES / RT_CAPTURE_FRAMES, then quit
+	//   RT_CAPTURE=<dir>  denoise_capture with RT_CAPTURE_POSES / RT_CAPTURE_FRAMES / RT_CAPTURE_REF / RT_CAPTURE_SKIP (+ RT_NOCLAMP), then quit
 	std::string gi = GetEnv("RT_GI");
 	if (!gi.empty()) m_giMode = (uint32_t)atoi(gi.c_str()) % 6;
 
@@ -99,8 +99,10 @@ Game::Game()
 	if (!capture.empty() && g_theDenoiseCapture)
 	{
 		std::string poses = GetEnv("RT_CAPTURE_POSES"), frames = GetEnv("RT_CAPTURE_FRAMES");
+		std::string ref = GetEnv("RT_CAPTURE_REF"), skip = GetEnv("RT_CAPTURE_SKIP");
+		m_noClamp = !GetEnv("RT_NOCLAMP").empty();
 		g_theDenoiseCapture->Start(capture, poses.empty() ? 200 : atoi(poses.c_str()),
-		                           frames.empty() ? 512 : atoi(frames.c_str()));
+		                           frames.empty() ? 512 : atoi(frames.c_str()), atoi(ref.c_str()), atoi(skip.c_str()));
 		m_isInAttractMode   = false;
 		m_quitAfterCapture  = true;
 	}
@@ -265,6 +267,10 @@ void Game::Render() const
 	const float upArr[3]  = { up.x,    up.y,    up.z    };
 	extern uint32_t g_rtNumLights;
 	g_theRTPath->SetGIMode(m_giMode);
+	if (capturing && g_theDenoiseCapture->InReferencePhase())
+		g_theRTPath->SetReferenceMode(m_giMode >= 3 ? 2u : 1u);
+	else
+		g_theRTPath->SetReferenceMode(m_noClamp ? 3u : 0u);
 	g_theRTPath->UpdateCameraVectors(eyeArr, fwdArr, rgtArr, upArr,
 	                                  fovTan, aspect,
 	                                  m_rtFrameId++, g_rtNumLights);

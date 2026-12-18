@@ -48,7 +48,10 @@ void main()
                 0, 0, 0,
                 eye, 0.001, dir, 10000.0, 0);
 
-    payloadColor = min(payloadColor, vec3(4.0));
+    // Firefly clamp; reference modes are left unclamped, so bias numbers include it.
+    const uint refMode = floatBitsToUint(cam.misc.w) & 0x3FFFFFFFu;
+    if (refMode == 0u)
+        payloadColor = min(payloadColor, vec3(4.0));
 
     // historyImage keeps the noisy albedo-demodulated light (HDR) for the
     // denoiser; alpha=0 marks sky.

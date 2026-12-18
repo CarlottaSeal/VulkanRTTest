@@ -54,6 +54,7 @@ public:
 	int   m_benchFrames      = 600;
 	std::vector<uint32_t> m_benchModes;
 	bool  m_quitAfterCapture = false;
+	bool  m_noClamp          = false;   // RT_NOCLAMP: real-time path without the firefly clamp
 private:
 	mutable uint32_t m_rtFrameId = 0;
 	bool m_isSlowMo;

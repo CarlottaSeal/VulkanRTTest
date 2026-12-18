@@ -16,14 +16,19 @@
 //   NNNN_clean.f32   RGB float32 demodulated light, mean of cleanFrames
 //   NNNN_albedo.u8   RGBA8, a=0 for sky
 //   NNNN_noisy.png / NNNN_clean.png  tonemapped previews
-// plus info.txt (width height cleanFrames) and poses.txt.
+// With refFrames > 0, the camera then stays for a reference phase (ground-truth
+// shading, see VulkanRTPath::SetReferenceMode) averaged over refFrames frames:
+//   NNNN_ref.f32     RGB float32 demodulated light
+// plus info.txt (width height cleanFrames refFrames) and poses.txt.
 class DenoiseCapture
 {
 public:
     static constexpr int kWarmupFrames = 20;
+    static constexpr int kRefLagFrames = 4;   // readback lag + mode switch
 
-    void Start(std::string const& outDir, int numPoses, int cleanFrames);
+    void Start(std::string const& outDir, int numPoses, int cleanFrames, int refFrames = 0, int skipPoses = 0);
     bool IsActive() const { return m_pose < m_numPoses; }
+    bool InReferencePhase() const { return IsActive() && m_inRef; }
     bool IsFinished() const { return m_numPoses > 0 && !IsActive() && m_written == m_numPoses; }
 
     // Main thread, once per RT frame, before the camera is uploaded.
@@ -36,6 +41,9 @@ private:
     std::string m_dir;
     int  m_numPoses    = 0;
     int  m_cleanFrames = 0;
+    int  m_refFrames   = 0;
+    bool m_inRef       = false;
+    int  m_refFrame    = 0;
     int  m_pose        = 0;
     int  m_frame       = 0;
     int  m_written     = 0;
@@ -48,6 +56,9 @@ private:
     std::vector<uint16_t> m_noisy;
     std::vector<uint8_t>  m_albedo;
     std::vector<float>    m_sum;
+    std::vector<float>    m_clean;
 
+    void RollPose();
     void NextPose();
+    void WriteSample();
 };

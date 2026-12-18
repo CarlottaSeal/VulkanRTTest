@@ -20,7 +20,7 @@ from export_kpcn import KPCN
 
 
 def load_set(d):
-    w, h, _ = map(int, open(f"{d}/info.txt").read().split())
+    w, h = map(int, open(f"{d}/info.txt").read().split()[:2])
     n = len(open(f"{d}/poses.txt").read().splitlines())
     samples = []
     for i in range(n):

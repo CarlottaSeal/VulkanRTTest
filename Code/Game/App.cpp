@@ -577,8 +577,9 @@ bool OnDenoiseCaptureEvent(EventArgs& args)
 	if (!g_theDenoiseCapture) return false;
 	int poses  = args.GetValue("poses", 200);
 	int frames = args.GetValue("frames", 512);
+	int ref    = args.GetValue("ref", 0);
 	std::string dir = args.GetValue("dir", "Data/DenoiseSet");
-	g_theDenoiseCapture->Start(dir, poses, frames);
+	g_theDenoiseCapture->Start(dir, poses, frames, ref);
 	g_theDevConsole->AddLine(Rgba8::GREEN, Stringf("denoise_capture: %d poses x %d frames -> %s",
 	                                               poses, frames, dir.c_str()));
 	return true;
