@@ -42,6 +42,16 @@ RandomNumberGenerator g_RNG;
 //extern AudioSystem* g_theAudio;
 extern Clock* s_theSystemClock;
 
+static std::string GetEnv(const char* name)
+{
+	char* v = nullptr;
+	size_t len = 0;
+	_dupenv_s(&v, &len, name);
+	std::string s = v ? v : "";
+	free(v);
+	return s;
+}
+
 Game::Game()
 {
 	m_isInAttractMode = true;
@@ -57,38 +67,43 @@ Game::Game()
 
 	PrintGameControlToDevConsole();
 
-	char* path = nullptr;
-	char* pose = nullptr;
-	size_t len = 0;
-	_dupenv_s(&path, &len, "RT_BENCH");
-	_dupenv_s(&pose, &len, "RT_BENCH_POSE");
-	if (path && fopen_s(&m_benchFile, path, "w") == 0 && m_benchFile)
+	// Unattended runs, configured by environment variables:
+	//   RT_GI=<0-5>       starting GI mode
+	//   RT_BENCH=<csv>    see m_benchFile
+	//   RT_CAPTURE=<dir>  denoise_capture with RT_CAPTURE_POSES / RT_CAPTURE_FRAMES, then quit
+	std::string gi = GetEnv("RT_GI");
+	if (!gi.empty()) m_giMode = (uint32_t)atoi(gi.c_str()) % 6;
+
+	std::string bench = GetEnv("RT_BENCH");
+	if (!bench.empty() && fopen_s(&m_benchFile, bench.c_str(), "w") == 0 && m_benchFile)
 	{
-		m_isInAttractMode = false;
-		m_freezeCamera    = true;
-		char* sync = nullptr;
-		_dupenv_s(&sync, &len, "RT_BENCH_SYNC");
-		m_syncGpuEachFrame = sync && sync[0] == '1';
-		free(sync);
-		char* modes = nullptr;
-		_dupenv_s(&modes, &len, "RT_BENCH_MODES");   // e.g. "0 3 4 5" (default), frames per mode in RT_BENCH_FRAMES
-		std::istringstream ms(modes ? modes : "0 3 4 5");
+		m_isInAttractMode  = false;
+		m_freezeCamera     = true;
+		m_syncGpuEachFrame = GetEnv("RT_BENCH_SYNC") == "1";
+		std::string modes  = GetEnv("RT_BENCH_MODES");
+		std::istringstream ms(modes.empty() ? "0 3 4 5" : modes);
 		for (uint32_t m; ms >> m; ) m_benchModes.push_back(m);
-		free(modes);
-		char* frames = nullptr;
-		_dupenv_s(&frames, &len, "RT_BENCH_FRAMES");
-		if (frames) m_benchFrames = atoi(frames);
-		free(frames);
-		if (pose)
+		std::string frames = GetEnv("RT_BENCH_FRAMES");
+		if (!frames.empty()) m_benchFrames = atoi(frames.c_str());
+		std::string pose = GetEnv("RT_BENCH_POSE");
+		if (!pose.empty())
 		{
 			Vec3& p = m_player->m_position;
 			EulerAngles& o = m_player->m_orientation;
-			sscanf_s(pose, "%f %f %f %f %f", &p.x, &p.y, &p.z, &o.m_yawDegrees, &o.m_pitchDegrees);
+			sscanf_s(pose.c_str(), "%f %f %f %f %f", &p.x, &p.y, &p.z, &o.m_yawDegrees, &o.m_pitchDegrees);
 		}
 		fprintf(m_benchFile, "mode,frame,t_s,dt_ms,trace_ms,denoise_ms,nn_sample,in,mid0,mid1,mid2,apply,temporal,w,h\n");
 	}
-	free(path);
-	free(pose);
+
+	std::string capture = GetEnv("RT_CAPTURE");
+	if (!capture.empty() && g_theDenoiseCapture)
+	{
+		std::string poses = GetEnv("RT_CAPTURE_POSES"), frames = GetEnv("RT_CAPTURE_FRAMES");
+		g_theDenoiseCapture->Start(capture, poses.empty() ? 200 : atoi(poses.c_str()),
+		                           frames.empty() ? 512 : atoi(frames.c_str()));
+		m_isInAttractMode   = false;
+		m_quitAfterCapture  = true;
+	}
 }
 
 Game::~Game()
@@ -165,6 +180,11 @@ void Game::Update()
 	if (g_theApp->WasKeyJustPressed('I'))
 	{
 		m_giMode = (m_giMode + 1) % 6;
+	}
+	if (m_quitAfterCapture && g_theDenoiseCapture->IsFinished())
+	{
+		g_theApp->g_isQuitting = true;
+		return;
 	}
 	if (m_benchFile)
 	{

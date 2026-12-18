@@ -53,6 +53,7 @@ public:
 	int   m_benchFrame       = 0;
 	int   m_benchFrames      = 600;
 	std::vector<uint32_t> m_benchModes;
+	bool  m_quitAfterCapture = false;
 private:
 	mutable uint32_t m_rtFrameId = 0;
 	bool m_isSlowMo;

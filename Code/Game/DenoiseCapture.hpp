@@ -24,6 +24,7 @@ public:
 
     void Start(std::string const& outDir, int numPoses, int cleanFrames);
     bool IsActive() const { return m_pose < m_numPoses; }
+    bool IsFinished() const { return m_numPoses > 0 && !IsActive() && m_written == m_numPoses; }
 
     // Main thread, once per RT frame, before the camera is uploaded.
     void Update(const VulkanRTPath::DenoiseFrame& frame, Vec3& camPos, EulerAngles& camOri);

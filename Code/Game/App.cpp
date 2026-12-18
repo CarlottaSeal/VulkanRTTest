@@ -79,6 +79,14 @@ void App::Startup()
 	windowConfig.m_inputSystem = g_theInput;
 	windowConfig.m_windowTitle = g_gameConfigBlackboard.GetValue("windowTitle", "Protogame3D");
 	windowConfig.m_isFullscreen = g_gameConfigBlackboard.GetValue("windowFullscreen", false);
+	{
+		// RT_WINDOW=1728x864: fixed client size for comparable timings (default: 90% of the desktop)
+		char* v = nullptr;
+		size_t len = 0;
+		_dupenv_s(&v, &len, "RT_WINDOW");
+		if (v) sscanf_s(v, "%dx%d", &windowConfig.m_clientSize.x, &windowConfig.m_clientSize.y);
+		free(v);
+	}
 	g_theWindow = new Window(windowConfig);
 
 	RendererConfig rendererConfig;
