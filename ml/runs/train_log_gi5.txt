@@ -1,14 +1,14 @@
-200 captured, 189 kept, 171 train / 18 val, loaded in 8s
-step   500  loss 0.0265  val PSNR noisy 15.83 box 21.82 model 23.09  (13s)  saved
-step  1000  loss 0.0254  val PSNR noisy 15.83 box 21.82 model 23.37  (25s)  saved
-step  1500  loss 0.0302  val PSNR noisy 15.83 box 21.82 model 23.51  (38s)  saved
-step  2000  loss 0.0236  val PSNR noisy 15.83 box 21.82 model 23.58  (50s)  saved
-step  2500  loss 0.0187  val PSNR noisy 15.83 box 21.82 model 23.64  (62s)  saved
-step  3000  loss 0.0209  val PSNR noisy 15.83 box 21.82 model 23.67  (75s)  saved
-step  3500  loss 0.0239  val PSNR noisy 15.83 box 21.82 model 23.64  (87s)
-step  4000  loss 0.0228  val PSNR noisy 15.83 box 21.82 model 23.68  (99s)  saved
-step  4500  loss 0.0208  val PSNR noisy 15.83 box 21.82 model 23.72  (112s)  saved
-step  5000  loss 0.0254  val PSNR noisy 15.83 box 21.82 model 23.74  (124s)  saved
-step  5500  loss 0.0186  val PSNR noisy 15.83 box 21.82 model 23.73  (137s)
-step  6000  loss 0.0209  val PSNR noisy 15.83 box 21.82 model 23.72  (149s)
-best val PSNR 23.74 dB -> runs/kpcn_gi5.pt
+200 captured, 189 kept, 171 train / 18 val, loaded in 6s
+step   500  loss 0.0254  val PSNR noisy 13.84 box 22.99 model 25.12  (13s)  saved
+step  1000  loss 0.0286  val PSNR noisy 13.84 box 22.99 model 25.59  (26s)  saved
+step  1500  loss 0.0284  val PSNR noisy 13.84 box 22.99 model 25.79  (38s)  saved
+step  2000  loss 0.0230  val PSNR noisy 13.84 box 22.99 model 25.88  (51s)  saved
+step  2500  loss 0.0214  val PSNR noisy 13.84 box 22.99 model 26.02  (63s)  saved
+step  3000  loss 0.0236  val PSNR noisy 13.84 box 22.99 model 26.04  (76s)  saved
+step  3500  loss 0.0231  val PSNR noisy 13.84 box 22.99 model 25.99  (88s)
+step  4000  loss 0.0204  val PSNR noisy 13.84 box 22.99 model 26.12  (101s)  saved
+step  4500  loss 0.0240  val PSNR noisy 13.84 box 22.99 model 26.13  (113s)  saved
+step  5000  loss 0.0268  val PSNR noisy 13.84 box 22.99 model 26.15  (126s)  saved
+step  5500  loss 0.0199  val PSNR noisy 13.84 box 22.99 model 26.15  (138s)
+step  6000  loss 0.0198  val PSNR noisy 13.84 box 22.99 model 26.15  (151s)
+best val PSNR 26.15 dB -> runs/kpcn_gi5.pt
